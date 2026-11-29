@@ -370,4 +370,17 @@ Each of these is a localized change: storage swaps behind the `/uploads/:file` r
 | httpOnly cookie session | localStorage token | Not readable by JS; mitigates XSS token theft. |
 
 ---
+### 4.4 API Endpoints
 
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| POST | `/api/visitors` | none (rate-limited) | Find-or-create visitor (name, last4?, consent) |
+| POST | `/api/photos` | none (consent required) | Upload photos |
+| GET | `/api/photos/feed` | none | Current slideshow job |
+| POST | `/api/photos/feed/advance` | none | Mark current job complete |
+| GET | `/uploads/:file` | none (opaque name) | Serve image file |
+| POST | `/api/admin/login` | none (rate-limited) | Verify PIN, set session cookie |
+| POST | `/api/admin/logout` | operator | Clear session cookie |
+| GET | `/api/admin/photos` | operator | List all photos |
+| DELETE | `/api/admin/photos/:id` | operator | Delete one photo + file |
+| DELETE | `/api/admin/visitors/:id` | operator | Delete visitor + all photos + files |
