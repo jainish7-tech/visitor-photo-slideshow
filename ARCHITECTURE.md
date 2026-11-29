@@ -24,46 +24,77 @@ The application is a plain PHP website backed by MySQL/MariaDB. PHP page files r
 
 The slideshow display polls the API for the oldest pending job, plays its photos in order, and marks the job complete. The queue is database-backed rather than held in PHP memory, so it persists across individual PHP requests and normal server restarts.
 
+```mermaid
 flowchart LR
     subgraph Visitors
-        P1[Phone / browser<br/>index.php kiosk]
-        P2[Desktop browser<br/>index.php kiosk]
+        P[Phone / browser\nindex.php kiosk]
     end
-
-    subgraph Apache["Apache + PHP application"]
-        PAGE[PHP page shells<br/>index.php, display.php,<br/>admin.php]
-        API[JSON API endpoints<br/>api/*.php]
-        LOGIC[src PHP modules<br/>validation, visitors,<br/>photos, jobs, auth]
-        PDO[PDO database layer<br/>src/db.php]
+    subgraph PHP[Apache + PHP application]
+        U[api/upload.php]
+        V[src/validation.php\nFileinfo + image checks]
+        S[src/photos.php\nmove uploaded files]
+        M[Visitor / job services]
+        F[api/feed.php]
+        A[api/advance.php]
+        L[api/my-photos.php]
+        O[Admin APIs\nPIN session]
+        IMG[api/file.php]
     end
+    DB[(MySQL / MariaDB\nvisitors, photos, jobs, rate_limits)]
+    FS[(uploads/\nUUID image files)]
+    TV[TV / computer browser\ndisplay.php + display.js]
+    ADM[Operator browser\nadmin.php]
 
-    DB[(MySQL / MariaDB<br/>visitors, photos,<br/>jobs, rate_limits)]
-    FS[(Local disk<br/>uploads/<uuid>.<ext>)]
-    TV[TV / computer browser<br/>display.php]
-    OP[Operator browser<br/>admin.php]
-
-    P1 --> PAGE
-    P2 --> PAGE
-    PAGE --> API
-    API --> LOGIC --> PDO --> DB
-    LOGIC --> FS
-    TV -->|GET api/feed.php<br/>polling| API
-    TV -->|GET api/file.php?f=...| API
-    TV -->|POST api/advance.php| API
-    OP -->|PIN login / photo list / delete| API
+    P -->|name, optional last4, consent, files| U --> V --> S
+    S --> FS
+    S --> M --> DB
+    M -->|create one FIFO job| DB
+    TV -->|poll feed| F --> DB
+    F -->|job and slide URLs| TV
+    TV -->|load image| IMG --> FS
+    TV -->|mark job complete| A --> DB
+    P -->|find / delete own photos| L --> DB
+    L --> FS
+    ADM --> O --> DB
+    ADM -->|list / delete photos| O
 ```
 
 ## Stack choices
 
-| Choice | Why | Alternatives considered |
-| --- | --- | --- |
-| **PHP 8.1+** | Runs the page shells and server-side application logic in the existing Apache/XAMPP environment. The project uses PHP modules and does not require a framework. | Laravel or Symfony would provide more framework facilities, but would add dependencies and conventions beyond this small application. |
-| **Apache + XAMPP** | Provides the local web server and PHP runtime used by the documented setup. `.htaccess` disables directory listing and blocks access to private project directories. | Nginx or another Apache/PHP hosting setup could also run the application with suitable configuration. |
-| **MySQL / MariaDB through PDO** | Stores visitor identity, photo metadata, persistent slideshow jobs and rate-limit counters. PDO uses prepared statements and exception mode. | SQLite could reduce setup for a single-user local installation, but the supplied project schema and connection layer use MySQL/MariaDB. |
-| **Photos on local disk** | Image bytes are stored in `uploads/`; database rows store metadata and opaque filenames. This keeps binary files out of database rows and makes deletion direct. | Object storage would be more suitable if the application were deployed across multiple web servers. |
-| **Vanilla JavaScript modules** | Handles upload interactions, visitor photo lookup/deletion, operator actions and slideshow polling without a frontend build step. | A frontend framework could be used, but is not required for the current pages and interactions. |
-| **Polling with JSON endpoints** | The display periodically requests `api/feed.php`, plays a returned job and posts to `api/advance.php`. This works with ordinary HTTP requests and requires no persistent connection. | Server-Sent Events or WebSockets could push updates, but the current implementation uses polling. |
-| **PHP sessions + password hashing** | Operator access uses `password_verify()` and a server-side session with an HttpOnly, SameSite=Strict cookie. | A separate identity provider or role-based account system would be needed for multiple operator accounts. |
+| Choice | Why it is used | Alternatives / notes |
+|---|---|---|
+| **PHP 8.1+** | Server-rendered page shells and standalone API endpoints; fits the supplied XAMPP setup. | A PHP framework could organize a larger application, but this project uses plain PHP. |
+| **MySQL / MariaDB with PDO** | Stores visitors, photo metadata, queue jobs and rate-limit events. PDO uses prepared statements and transactions. | SQLite or PostgreSQL could be used in a redesign, but the supplied schema and setup target MySQL/MariaDB. |
+| **Apache / XAMPP** | Local development and serving PHP pages/API endpoints from `htdocs`. | Production deployment may use another PHP-capable web server with equivalent access controls. |
+| **Local filesystem (`uploads/`)** | Stores photo bytes separately from database metadata; filenames are UUID-based. | Object storage would be a possible future option for multi-server hosting. |
+| **PHP Fileinfo + image inspection** | Detects the actual MIME type and checks that uploaded content is a readable image. | The current implementation does not re-encode, resize or strip EXIF metadata. |
+| **Vanilla JavaScript** | Handles kiosk interactions, form validation, API calls, slideshow playback/polling and operator UI. | No frontend build system or framework is required. |
+| **Database-backed FIFO jobs** | The `jobs` table preserves queue state between PHP requests. | An in-memory PHP queue would not be shared between requests and would be lost between executions. |
+
+## Folder and request responsibilities
+
+| Path | Responsibility |
+|---|---|
+| `index.php` | Visitor kiosk: upload form, success view and self-service photo management UI |
+| `display.php` | TV/computer slideshow page shell and idle/error states |
+| `admin.php` | Operator sign-in and photo-management page shell |
+| `api/upload.php` | Validates consent and visitor input, receives files, stores photos and creates a slideshow job |
+| `api/feed.php` | Returns the oldest pending slideshow job or `null` |
+| `api/advance.php` | Marks a slideshow job complete so the next job can play |
+| `api/my-photos.php` | Finds or deletes a visitor's selected photos using name + last four digits |
+| `api/file.php` | Validates an opaque filename and serves the image bytes |
+| `api/admin-*.php` | Operator PIN login/logout and protected photo listing/deletion |
+| `src/bootstrap.php` | Loads configuration/modules and provides shared API helpers |
+| `src/db.php` | Creates the PDO connection and ensures the schema exists |
+| `src/validation.php` | Server-side validation and uploaded-file normalization |
+| `src/visitors.php` | Visitor identity matching and visitor-record lifecycle |
+| `src/photos.php` | Photo storage, lookup, deletion, admin listing and retention cleanup |
+| `src/jobs.php` | Database-backed FIFO slideshow job creation and completion |
+| `src/auth.php` | Operator session lifecycle and authorization checks |
+| `src/rate_limit.php` | IP-based request-attempt limiting stored in MySQL |
+| `sql/schema.sql` | Database table definitions |
+| `uploads/` | Stored uploaded images; intended to be blocked from direct web access |
+| `assets/css/`, `assets/js/` | Responsive styling and browser-side application logic |
 
 ## Data model
 
@@ -72,191 +103,170 @@ erDiagram
     VISITORS ||--o{ PHOTOS : owns
     VISITORS {
         char id PK "UUID"
-        varchar name_display "Name as entered"
-        varchar name_norm "Normalized name for matching"
-        char ident_last4 "Optional last 4 phone digits"
-        tinyint consent "Consent flag"
-        datetime consent_at "UTC consent timestamp"
+        varchar name_display
+        varchar name_norm
+        char ident_last4 "nullable"
+        boolean consent
+        datetime consent_at
         datetime created_at
         datetime last_seen_at
     }
     PHOTOS {
-        int id PK "Auto increment"
+        int id PK "auto increment"
         char visitor_id FK
-        varchar filename UK "UUID plus image extension"
+        varchar filename UK
         varchar mime
         int bytes
         datetime uploaded_at
     }
     JOBS {
-        bigint seq PK "FIFO order"
-        char id UK "UUID job id"
+        bigint seq PK "FIFO sequence"
+        char id UK "job UUID"
         text photo_ids "JSON array of photo IDs"
         datetime created_at
-        datetime completed_at "Null while pending"
+        datetime completed_at "nullable"
     }
     RATE_LIMITS {
         bigint id PK
-        varchar bucket "login or lookup"
+        varchar bucket
         varchar ip
         datetime created_at
     }
 ```
 
-- `visitors` stores a UUID, the displayed name, a normalized name for matching, optional last-four digits, and consent timestamps.
-- A returning visitor is matched by `name_norm + ident_last4`. A missing last-four value does not match an existing visitor, so that upload is treated as a new visitor.
-- `photos` stores metadata only. The image bytes are kept in `uploads/` and filenames are generated UUIDs with an allowed extension.
-- `photos.visitor_id` references `visitors.id` with `ON DELETE CASCADE`. The PHP photo service also removes the corresponding disk files when photos are deleted.
-- `jobs` persists the slideshow FIFO queue because PHP requests do not share in-memory state. `seq` determines queue order; `photo_ids` is a JSON array containing the photos for that upload.
-- `rate_limits` stores request attempts by bucket and IP address so limits continue to work across separate PHP requests.
-- Indexes support visitor-photo lookup, newest-first operator listings, retention cleanup, pending queue lookup and rate-limit counting.
+- `visitors` identifies a visitor by normalized name and optional last four phone digits. The unique key on `(name_norm, ident_last4)` prevents duplicate identities where the optional digits are present; MySQL permits multiple `NULL` values in this unique key.
+- `photos` stores metadata only. The image bytes are stored in `uploads/` under a UUID-based filename. A foreign key links each photo to its visitor and cascades the photo-row deletion when a visitor row is deleted.
+- `jobs` stores one queue job per successful upload. `seq` determines FIFO order; `photo_ids` stores the ordered photo IDs for that job.
+- `rate_limits` stores IP-based attempt records for visitor lookup/delete and operator PIN login.
+- The schema uses InnoDB and `utf8mb4`; timestamps are stored in UTC.
 
 ## Upload flow
 
 ```mermaid
 sequenceDiagram
     participant Browser as Visitor browser
-    participant API as api/upload.php
-    participant Validate as PHP validation / photos
-    participant Disk as uploads/
-    participant DB as MySQL via PDO
-    participant Queue as jobs table
-    participant Display as display.php browser
+    participant PHP as api/upload.php
+    participant Files as PHP upload temp / uploads/
+    participant DB as MySQL
+    participant TV as display.php
 
-    Browser->>API: POST multipart (name, last4?, consent, files[])
-    API->>API: Check POST method and X-Requested-With header
-    API->>API: Require consent = true
-    API->>Validate: Validate visitor fields and file count
-    Validate->>Validate: Check upload errors, size, MIME and image readability
-    Validate->>Disk: Move files using UUID filenames
-    Validate->>DB: Begin transaction
-    DB->>DB: Find or create visitor
-    DB->>DB: Insert photo metadata rows
-    DB->>DB: Read capped earlier photos, if any
-    DB->>Queue: Insert one FIFO job (new photos, then earlier photos)
-    DB-->>Validate: Commit transaction
-    Validate-->>API: Visitor and photo result
-    API-->>Browser: 201 JSON success response
-    Display->>API: GET api/feed.php (poll)
-    API->>Queue: Read oldest pending job
-    Queue-->>Display: Job and slide URLs
-    Display->>API: GET api/file.php?f=UUID.ext
-    Display->>API: POST api/advance.php after playback
-```
-
-If saving or inserting metadata fails, the upload handler rolls back an open database transaction and removes files already written during that request. The endpoint returns a structured JSON error through the shared API helper.
-
-## Slideshow flow
-
-```mermaid
-sequenceDiagram
-    participant TV as Display browser
-    participant JS as assets/js/display.js
-    participant Feed as api/feed.php
-    participant Jobs as src/jobs.php
-    participant DB as MySQL jobs/photos
-    participant File as api/file.php
-    participant Advance as api/advance.php
-
-    JS->>Feed: GET feed.php (repeated polling)
-    Feed->>Jobs: current_job()
-    Jobs->>DB: Mark old pending jobs stale
-    Jobs->>DB: Select oldest pending job by seq
-    Jobs->>DB: Resolve photo IDs still present
-    DB-->>Jobs: Job and existing photo records
-    Jobs-->>Feed: Job with slide URLs, or null
-    Feed-->>JS: JSON {job}
-    loop Each slide in the job
-        JS->>File: Load image by opaque UUID filename
-        File-->>JS: Image bytes
-        JS->>JS: Display for configured slide duration
+    Browser->>PHP: POST multipart (name, last4?, consent, files[])
+    PHP->>PHP: Check method, XHR header and consent
+    PHP->>PHP: Validate name, optional last4 and file count
+    PHP->>Files: PHP receives files in temporary upload area
+    PHP->>PHP: Fileinfo MIME check + getimagesize()
+    alt Any file invalid / too large
+        PHP-->>Browser: JSON error (400 / 413 / 415)
+    else Files pass validation
+        PHP->>Files: Move files to UUID filenames in uploads/
+        PHP->>DB: Begin transaction
+        PHP->>DB: Find or create visitor
+        PHP->>DB: Insert photo metadata rows
+        PHP->>DB: Create FIFO job (new photos + prior photos)
+        PHP->>DB: Commit
+        PHP-->>Browser: 201 with visitor name, returning flag and photo URLs
+        TV->>PHP: Poll api/feed.php
+        PHP->>DB: Read oldest pending job
+        PHP-->>TV: Job ID, slide duration and ordered slides
+        TV->>PHP: GET api/file.php for each photo
+        TV->>PHP: POST api/advance.php after job finishes
+        PHP->>DB: Mark job completed
     end
-    JS->>Advance: POST {jobId}
-    Advance->>DB: Set completed_at if still pending
-    Advance-->>JS: 204
-    JS->>Feed: Poll immediately for next job
 ```
 
-- The display page is a browser page intended for a TV or computer screen. It does not require a keyboard.
-- `display.js` polls at the configured `poll_interval_ms`. If requests fail, it increases the delay up to 30 seconds and retries.
-- The server returns the oldest uncompleted job ordered by the auto-increment `seq` value.
-- A job contains newly uploaded photos first, followed by up to `max_prior_slides` earlier photos for the same returning visitor, ordered oldest to newest.
-- Photos deleted after a job was created are skipped when the job is resolved.
-- The display preloads the next image, uses two image layers for transitions, skips images that fail to load, and calls `advance.php` after the job finishes.
-- The advance operation is idempotent: updating an already completed or unknown job has no further effect.
-- Jobs older than `queue_stale_minutes` are marked completed when the feed is read.
+## Queue and display behaviour
 
-## Visitor photo management
+1. `save_upload()` validates and moves the uploaded image files into `uploads/`.
+2. Within a MySQL transaction, the application finds or creates the visitor, inserts photo metadata and creates one job.
+3. The job's photo order is new uploads first, followed by up to `max_prior_slides` earlier photos, oldest-to-newest among the selected earlier photos.
+4. `api/feed.php` calls `current_job()`, which marks over-age pending jobs stale and returns the oldest remaining job.
+5. `display.js` polls at `poll_interval_ms`, plays the slides for `slide_duration_ms`, and calls `api/advance.php` when the job finishes. The client retries advancing if needed and backs off when the server is unreachable.
+6. If no job is pending, the display shows its idle state. Jobs whose photos have since been deleted are resolved without those missing photos; an empty job is completed and skipped.
 
-The kiosk page (`index.php`) has two modes: upload and “My photos / delete”.
+## Concurrency and consistency
 
-```mermaid
-flowchart TD
-    A[Visitor opens index.php] --> B{Choose mode}
-    B -->|Upload| C[Enter name, optional last 4,<br/>select photos and consent]
-    C --> D[POST api/upload.php]
-    D --> E[Success view and queued photo preview]
-    B -->|My photos / delete| F[Enter name and last 4 digits]
-    F --> G[POST api/my-photos.php]
-    G --> H{Matching photos found?}
-    H -->|No| I[Show not-found message]
-    H -->|Yes| J[Select photos]
-    J --> K[DELETE api/my-photos.php<br/>with selected photo IDs]
-    K --> L[Delete database rows and disk files]
-```
-
-- Looking up and deleting photos requires both the visitor name and the same last four digits used at upload.
-- The server checks that the selected photo IDs belong to the matched visitor before deleting them.
-- If the visitor's final photo is deleted, the visitor row is also removed.
-- The kiosk resets the upload success view after 30 seconds and resets an idle photo-management view after 60 seconds.
-
-## Operator flow
-
-- `admin.php` provides the operator page shell.
-- `api/admin-login.php` verifies the configured PIN with `password_verify()` and creates a PHP session.
-- `api/admin-photos.php` requires an active operator session to list all uploaded photos or delete one photo.
-- `api/admin-logout.php` clears and destroys the operator session.
-- Failed PIN attempts are rate-limited to 5 attempts per 15 minutes per IP.
-
-## Concurrency and persistence
-
-- **Request state:** PHP handles each HTTP request independently. The slideshow queue and rate-limit counters are stored in MySQL rather than relying on PHP process memory.
-- **Photo names:** Uploaded files use random UUID filenames, preventing ordinary filename collisions and avoiding visitor names in public image URLs.
-- **Database writes:** Upload metadata and the corresponding slideshow job are inserted inside a PDO transaction. If the transaction fails, the handler rolls it back and removes files written for that upload.
-- **Visitor creation:** The unique index on `(name_norm, ident_last4)` prevents duplicate identities when concurrent first uploads use the same name and last-four digits. The visitor service handles a duplicate-key race by re-reading the matching row.
-- **Queue order:** `jobs.seq` is an auto-increment value and pending jobs are selected in ascending order. A single upload creates one job containing its complete ordered photo list, so photos from separate jobs are not intentionally mixed.
-- **Display polling:** The browser ignores the job it has already finished locally until the server confirms the advance request. If advancing fails, the browser retries with backoff.
-- **Multiple display clients:** The project has a shared database queue, but it does not implement a separate per-display queue or an exclusive display lease. The documented flow is one display client consuming the queue.
+- **Upload requests:** PHP receives each request's uploaded files in its own temporary upload area. The application uses UUID filenames so different uploads do not intentionally overwrite each other's files.
+- **Database writes:** visitor/photo/job changes are grouped in a PDO transaction. A unique visitor identity key handles a simultaneous first upload for the same normalized name and last-four combination.
+- **Filesystem and database:** filesystem moves/deletes are not part of the MySQL transaction. The upload code attempts to remove newly moved files if the database transaction fails; a process or machine failure at the wrong moment can still leave an orphan file.
+- **Queue ordering:** the `jobs.seq` auto-increment value defines FIFO order. Each upload creates a single job, keeping that upload's photos grouped together.
+- **Display polling:** the display asks for the oldest pending job and later marks it complete. The implementation is intended for one display consumer; it does not implement a distributed claim/lease for several competing displays.
 
 ## Privacy and security controls
 
-| Risk | Control |
-| --- | --- |
-| Photos shown without permission | Consent is required in the browser and independently enforced by `api/upload.php` before validation or storage. Consent state and timestamp are stored with the visitor record. |
-| Visitor names exposed in filenames | Stored filenames are random UUIDs with an allowed extension; names are not used as file paths. |
-| Direct browsing of uploaded files | `uploads/.htaccess` denies direct web access; images are served through `api/file.php`. |
-| Path traversal through image requests | `api/file.php` accepts only a UUID filename with `.jpg`, `.png` or `.webp`, then checks that the file exists. |
-| Spoofed image extensions or MIME types | The server checks MIME using `finfo` and verifies readability with `getimagesize`; only JPEG, PNG and WebP are accepted. |
-| Oversized uploads | Per-file and per-request limits are checked in PHP configuration and application settings (`max_file_mb`, `max_files`). |
-| SQL injection | Database queries use PDO prepared statements for user-supplied values. |
-| Cross-site request forgery on state-changing API calls | State-changing endpoints require the `X-Requested-With: fetch` header. |
-| Operator access by unauthorised users | Operator PIN is checked with `password_verify`; protected endpoints require an unexpired server-side session. |
-| Session theft / script access to session cookie | Session cookie is HttpOnly and SameSite=Strict; Secure is enabled when HTTPS is detected. |
-| Brute-force PIN and visitor lookup attempts | Failed login attempts and visitor lookup/delete requests are rate-limited by IP and time window. |
-| Stored script injection through visitor names | Browser UI uses `textContent` and DOM construction for user-provided display text rather than inserting visitor names as HTML. |
-| Visitor changes their mind | Visitors can find and delete selected photos; operator can also delete photos. Deleting the last photo removes the visitor identity row. |
-| Indefinite retention of old photos | `retention_days` controls periodic cleanup of old photos, idle visitor rows and completed queue records. |
-| Private source/configuration files exposed | `.htaccess` blocks web access to `src/`, `sql/`, `partials/`, `uploads/` and `config*.php`; directory listing is disabled. |
+| Risk | Implemented control | Important limitation |
+|---|---|---|
+| Upload without consent | Consent is checked by the server before file storage. | Consent is recorded at visitor level, not as a separate per-photo event. |
+| Fake file extension / MIME | Fileinfo detects actual MIME; `getimagesize()` checks image readability. | Files are not re-encoded or sanitized at the pixel/metadata level. |
+| Direct filename disclosure | Random UUID-based filenames; photo bytes served through `api/file.php`. | Display/file access is not protected by a secret display key or visitor authentication. |
+| Path traversal | File endpoint accepts only UUID plus an allowed extension. | Web-server directory protections should still be verified in deployment. |
+| Visitor data lookup abuse | Name + last-four lookup is rate-limited by IP. | Name + last four is weak identity and can be known/shared. |
+| Operator PIN guessing | 5 attempts per 15 minutes per IP; `password_verify()` checks the configured hash. | Change the sample PIN before real use and use HTTPS on deployed systems. |
+| Operator session theft | HttpOnly, SameSite=Strict cookie; Secure flag when HTTPS is detected; session expiry. | Session lifetime defaults to 8 hours. |
+| Cross-site state-changing requests | Mutating endpoints require `X-Requested-With: fetch`. | This is a basic request guard, not a substitute for a full CSRF-token design in every deployment. |
+| Stored personal data | Minimal visitor identity fields; visitor can delete photos; retention cleanup is configurable. | Original image metadata, including possible EXIF/GPS, is not stripped by this implementation. |
+| Old queue entries | Pending jobs older than configured age are marked complete when feed is read. | Cleanup depends on feed requests for stale queue processing. |
 
-## Configuration and deployment notes
+## Configuration
 
-- Copy `config.sample.php` to `config.php` and set the database credentials and a private operator PIN hash.
-- The sample configuration uses the XAMPP default MySQL account and includes a demo PIN. These values must be changed before a public deployment.
-- `src/db.php` connects through PDO MySQL. If the configured database does not exist, it attempts to create it using the configured database account, then creates the schema when the expected tables are absent.
-- `sql/schema.sql` defines the MySQL/MariaDB tables and indexes. The schema comments specify MariaDB 10.2.1+ / MySQL 8.0.16+ with InnoDB.
-- Required PHP extensions documented by the project are `pdo_mysql`, `fileinfo` and `mbstring`.
-- PHP's `upload_max_filesize` and `post_max_size` must be compatible with the application's configured upload limits.
-- Uploaded image files are stored locally in `uploads/`; this design assumes one application host and a writable uploads directory.
+The application loads `config.php` when present; otherwise it falls back to `config.sample.php`.
+
+| Configuration | Default | Description |
+|---|---:|---|
+| `db.host` | `127.0.0.1` | MySQL host |
+| `db.port` | `3306` | MySQL port |
+| `db.name` | `visitor_photo_slideshow` | Database name |
+| `db.user` | `root` | XAMPP default database user |
+| `db.password` | empty | XAMPP default password |
+| `operator_pin_hash` | sample hash | Password hash for operator PIN (sample PIN: `1234`) |
+| `session_hours` | `8` | Operator session duration |
+| `max_file_mb` | `10` | Per-photo upload limit |
+| `max_files` | `10` | Photos per upload |
+| `max_prior_slides` | `30` | Number of earlier photos included in a returning visitor's job |
+| `retention_days` | `30` | Retention period; `0` disables automatic deletion |
+| `queue_stale_minutes` | `30` | Maximum age for pending jobs |
+| `slide_duration_ms` | `5000` | Duration per slide |
+| `poll_interval_ms` | `3000` | Display polling interval |
+| `debug` | `false` | Whether API errors may expose exception messages |
+
+## Local setup (XAMPP)
+
+1. Start Apache and MySQL in the XAMPP Control Panel.
+2. Copy the project folder into `C:\xampp\htdocs\visitor-photo-slideshow`.
+3. Optionally copy `config.sample.php` to `config.php` and set the database credentials and a newly generated operator PIN hash.
+4. Open `http://localhost/visitor-photo-slideshow/` in a browser. The application creates the database (if the configured MySQL user has permission) and tables on first use. Alternatively, import `sql/schema.sql` using phpMyAdmin after creating/selecting the database.
+5. Open `display.php` on the TV/computer and `admin.php` for operator management. Change the sample operator PIN before using the system with real visitors.
+
+Required PHP extensions listed by the project: `pdo_mysql`, `fileinfo` and `mbstring`.
+
+
+## 3. Data Model
+
+Two tables. `visitors` is keyed by a UUID; `photos` belongs to a visitor and uses an unsigned integer id for cheap admin operations.
+
+### 3.1 Entity-Relationship (Mermaid)
+
+```mermaid
+erDiagram
+    VISITORS ||--o{ PHOTOS : "has"
+    VISITORS {
+        char36 id PK "UUID"
+        varchar60 name_display "as entered"
+        varchar60 name_norm "lower/trim/collapse"
+        char4 ident_last4 "nullable, 4 digits"
+        tinyint consent "0/1"
+        datetime3 consent_at "UTC ISO8601"
+        datetime3 created_at "UTC"
+        datetime3 last_seen_at "UTC"
+    }
+    PHOTOS {
+        int_unsigned id PK "auto-increment"
+        char36 visitor_id FK
+        varchar64 filename "opaque uuid.ext"
+        varchar100 mime "image/jpeg or image/png"
+        int_unsigned bytes "size"
+        datetime3 uploaded_at "UTC"
+    }
+```
 
 ### 3.2 SQL Schema (`server/src/db/schema.mysql.sql`)
 
