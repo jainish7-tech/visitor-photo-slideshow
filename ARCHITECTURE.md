@@ -16,135 +16,228 @@ It is a **single-instance web deployment**: one Node process, one MySQL database
 
 ---
 
-## 1.1 Project Structure
+# Architecture
 
-```
-visitor-photo-slideshow/
-├── package.json                  # Root scripts: dev (client+server), build, start; single entry for graders
-├── .gitignore                    # Ignores node_modules, client/dist, server/data, server/uploads, .env
-├── README.md                     # Setup, env vars, run/build commands, demo flow
-│
-├── client/                       # React + Vite SPA (Kiosk, Display, Admin pages)
-│   ├── package.json              # Client dependencies and Vite scripts
-│   ├── index.html                # SPA shell with viewport meta tag for responsive layout
-│   ├── vite.config.js            # Dev proxy for /api and /uploads to Express; build outDir = dist
-│   ├── public/
-│   │   └── favicon.svg           # Static asset served as-is by Vite
-│   └── src/
-│       ├── main.jsx              # React bootstrap, router mount, global CSS import
-│       ├── App.jsx               # Route table: / (Kiosk), /display (Display), /admin (Admin)
-│       │
-│       ├── pages/                # One file per route; composes components and hooks
-│       │   ├── KioskPage.jsx     # Visitor identify + upload form + their prior photos
-│       │   ├── DisplayPage.jsx   # Fullscreen slideshow driven by polling
-│       │   └── AdminPage.jsx     # PIN gate, then photo moderation (list/delete)
-│       │
-│       ├── components/
-│       │   ├── common/           # Reusable, page-agnostic UI
-│       │   │   ├── Button.jsx        # Shared button with disabled/loading state
-│       │   │   ├── TextField.jsx     # Labeled input with inline validation error
-│       │   │   ├── Spinner.jsx       # Loading state
-│       │   │   ├── ErrorMessage.jsx  # Error state with optional retry action
-│       │   │   └── EmptyState.jsx    # Empty state (no photos yet)
-│       │   ├── kiosk/
-│       │   │   ├── VisitorForm.jsx   # Name/identifier form to recognize returning visitors
-│       │   │   ├── PhotoPicker.jsx   # File select/camera capture with preview and type/size checks
-│       │   │   └── PhotoGrid.jsx     # Responsive grid of a visitor's prior photos
-│       │   ├── display/
-│       │   │   └── SlideshowStage.jsx # Renders current slide with crossfade; handles empty/error
-│       │   └── admin/
-│       │       ├── PinForm.jsx       # Operator PIN entry
-│       │       └── PhotoTable.jsx    # Admin list of all photos with delete action
-│       │
-│       ├── hooks/
-│       │   ├── usePolling.js         # Interval fetch with cleanup, pause on error, backoff
-│       │   ├── useUpload.js          # Upload state machine: idle/uploading/success/error
-│       │   └── useOperatorSession.js # Admin login state and logout
-│       │
-│       ├── api/                      # All HTTP calls live here; components never call fetch
-│       │   ├── http.js               # fetch wrapper: base URL, JSON, credentials, error normalization
-│       │   ├── photosApi.js          # Upload, list by visitor, slideshow feed, feed advance
-│       │   ├── visitorsApi.js        # Find-or-create visitor
-│       │   └── adminApi.js           # Login, logout, list all, delete photo
-│       │
-│       ├── utils/
-│       │   └── validation.js         # Client-side rules (file type/size, required fields)
-│       │
-│       └── styles/
-│           └── global.css            # CSS variables, base reset, responsive breakpoints, TV-size rules
-│
-└── server/                       # Express API plus static host for the built client
-    ├── package.json              # Server dependencies (express, mysql2, multer, file-type, etc.)
-    ├── .env.example              # PORT, NODE_ENV, DB_HOST/PORT/USER/PASSWORD/NAME, OPERATOR_PIN_HASH,
-    │                             # SESSION_SECRET, UPLOAD_DIR, MAX_FILE_MB, MAX_FILES_PER_UPLOAD,
-    │                             # RETENTION_DAYS, QUEUE_STALE_MINUTES, SLIDE_DURATION_MS, TZ
-    ├── src/
-    │   ├── index.js              # Entry point: load config, init DB pool, start listening
-    │   ├── app.js                # Express setup: middleware, API routes, /uploads static, serves ../client/dist with SPA fallback
-    │   │
-    │   ├── config/
-    │   │   └── env.js            # Reads and validates environment variables; single source of config
-    │   │
-    │   ├── db/
-    │   │   ├── connection.js     # Opens mysql2 pool; applies schema.mysql.sql on boot
-    │   │   └── schema.mysql.sql  # Tables: visitors, photos (+ indexes, CHECK constraints)
-    │   │
-    │   ├── routes/               # HTTP layer only: parse request, call service, send response
-    │   │   ├── visitors.routes.js # POST /api/visitors (find-or-create)
-    │   │   ├── photos.routes.js   # POST upload, GET by visitor, GET feed, POST feed/advance
-    │   │   └── admin.routes.js    # POST login/logout, GET all photos, DELETE photo
-    │   │
-    │   ├── services/             # Business logic and DB queries
-    │   │   ├── visitorService.js  # Visitor lookup/creation
-    │   │   ├── photoService.js    # Save metadata, query feeds, delete record + file
-    │   │   └── authService.js     # Verify PIN against hash, issue/verify signed session token
-    │   │
-    │   ├── middleware/
-    │   │   ├── upload.js          # Multer config: size limit, image MIME whitelist, safe filenames
-    │   │   ├── requireOperator.js # Guards admin routes via signed session cookie
-    │   │   ├── loginRateLimit.js  # Throttles PIN attempts (brute-force protection)
-    │   │   ├── validate.js        # Runs request body/query checks and returns 400 with field errors
-    │   │   └── errorHandler.js    # Central JSON error responses; hides internals
-    │   │
-    │   └── validators/
-    │       └── schemas.js         # Server-side validation rules for visitor, upload, and login payloads
-    │
-    ├── data/                     # (unused in MySQL mode; kept for future SQLite fallback — OPTIONAL)
-    ├── uploads/                  # Runtime uploaded images (gitignored)
-    │   └── .gitkeep              # Keeps folder in repo so upload path exists (OPTIONAL)
-    └── tests/                    # (OPTIONAL)
-        └── photos.test.js        # Jest + Supertest tests for upload + feed endpoints
+## Overview
+
+The application is a plain PHP website backed by MySQL/MariaDB. PHP page files render the kiosk, display and operator page shells. Separate PHP API endpoints handle uploads, visitor photo management, slideshow jobs and operator actions. Uploaded image files are stored on disk in `uploads/`; MySQL stores visitor records, photo metadata, queue jobs and rate-limit records.
+
+The slideshow display polls the API for the oldest pending job, plays its photos in order, and marks the job complete. The queue is database-backed rather than held in PHP memory, so it persists across individual PHP requests and normal server restarts.
+
+```mermaid
+flowchart LR
+    subgraph Visitors
+        P[Phone / browser\nindex.php kiosk]
+    end
+    subgraph PHP[Apache + PHP application]
+        U[api/upload.php]
+        V[src/validation.php\nFileinfo + image checks]
+        S[src/photos.php\nmove uploaded files]
+        M[Visitor / job services]
+        F[api/feed.php]
+        A[api/advance.php]
+        L[api/my-photos.php]
+        O[Admin APIs\nPIN session]
+        IMG[api/file.php]
+    end
+    DB[(MySQL / MariaDB\nvisitors, photos, jobs, rate_limits)]
+    FS[(uploads/\nUUID image files)]
+    TV[TV / computer browser\ndisplay.php + display.js]
+    ADM[Operator browser\nadmin.php]
+
+    P -->|name, optional last4, consent, files| U --> V --> S
+    S --> FS
+    S --> M --> DB
+    M -->|create one FIFO job| DB
+    TV -->|poll feed| F --> DB
+    F -->|job and slide URLs| TV
+    TV -->|load image| IMG --> FS
+    TV -->|mark job complete| A --> DB
+    P -->|find / delete own photos| L --> DB
+    L --> FS
+    ADM --> O --> DB
+    ADM -->|list / delete photos| O
 ```
 
-**Module boundaries:**
+## Stack choices
 
-1. `client/src/api/` is the only code that talks HTTP; pages and components consume hooks and API functions, never `fetch` directly.
-2. Pages compose components and hooks. `components/common` is shared UI; `kiosk/`, `display/`, and `admin/` are page-specific.
-3. Server `routes/` handle HTTP only; `services/` hold all logic and SQL via `db/connection.js`; routes never touch the database directly.
-4. `middleware/` and `validators/` handle cross-cutting concerns so routes and services stay clean.
-5. `config/env.js` is the single source of environment config; `app.js` is the single place that serves `uploads/` and the built `client/dist`.
-
-**Build/run paths:** In dev, Vite proxies `/api` and `/uploads` to Express. In production, `client/dist/` is served by Express with SPA fallback.
-
----
-
-## 2. Stack Choices and Rationale
-
-| Layer | Choice | Rationale |
+| Choice | Why it is used | Alternatives / notes |
 |---|---|---|
-| Frontend | React + Vite | Component model fits three distinct pages (kiosk, display, admin). Vite gives a fast dev loop and a simple production build. Well-understood, easy to demo. |
-| Backend | Node.js + Express | Minimal HTTP layer with a huge ecosystem. Same language as the frontend, so one mental model. No framework overhead for a small API surface. |
-| Database | MySQL 8.0.16+ / MariaDB 10.2.1+ via `mysql2` pool | XAMPP/phpMyAdmin familiarity for local dev; real foreign keys and CHECK constraints; schema is portable to managed MySQL. |
-| File storage | Local `uploads/` directory | Sufficient for a single-instance demo. Files are served via an app route (not static directory listing) so filenames are opaque. Swappable for S3 later — see §7. |
-| Slideshow transport | HTTP polling (2 s) | Simpler than WebSockets/SSE and adequate for a 5 s-per-slide cadence. A poll returns the current job; the client animates locally. |
-| Validation | `multer` (limits) + `file-type` (magic bytes) | Defense in depth: extension/MIME check *and* magic-byte sniffing so a renamed `.exe` cannot pass as `.jpg`. |
-| Auth | Operator PIN verified against a hash; signed session token in httpOnly cookie | PIN never leaves the server in plaintext; token guards admin routes and is unreadable by JS (XSS-resistant). |
-| Testing | Jest + Supertest | Standard for Express; tests hit the API without a browser. Fast and deterministic. |
-| Config | `dotenv` + `.env.example` | All tunables (retention, size limits, slide duration) are env vars with documented defaults. No secrets committed. |
+| **PHP 8.1+** | Server-rendered page shells and standalone API endpoints; fits the supplied XAMPP setup. | A PHP framework could organize a larger application, but this project uses plain PHP. |
+| **MySQL / MariaDB with PDO** | Stores visitors, photo metadata, queue jobs and rate-limit events. PDO uses prepared statements and transactions. | SQLite or PostgreSQL could be used in a redesign, but the supplied schema and setup target MySQL/MariaDB. |
+| **Apache / XAMPP** | Local development and serving PHP pages/API endpoints from `htdocs`. | Production deployment may use another PHP-capable web server with equivalent access controls. |
+| **Local filesystem (`uploads/`)** | Stores photo bytes separately from database metadata; filenames are UUID-based. | Object storage would be a possible future option for multi-server hosting. |
+| **PHP Fileinfo + image inspection** | Detects the actual MIME type and checks that uploaded content is a readable image. | The current implementation does not re-encode, resize or strip EXIF metadata. |
+| **Vanilla JavaScript** | Handles kiosk interactions, form validation, API calls, slideshow playback/polling and operator UI. | No frontend build system or framework is required. |
+| **Database-backed FIFO jobs** | The `jobs` table preserves queue state between PHP requests. | An in-memory PHP queue would not be shared between requests and would be lost between executions. |
 
-**Non-choice (explicitly rejected):** microservices, message queues, Kubernetes, a separate auth service, an ORM (Prisma/Sequelize). All are unjustified at this scale and would hurt explainability.
+## Folder and request responsibilities
 
----
+| Path | Responsibility |
+|---|---|
+| `index.php` | Visitor kiosk: upload form, success view and self-service photo management UI |
+| `display.php` | TV/computer slideshow page shell and idle/error states |
+| `admin.php` | Operator sign-in and photo-management page shell |
+| `api/upload.php` | Validates consent and visitor input, receives files, stores photos and creates a slideshow job |
+| `api/feed.php` | Returns the oldest pending slideshow job or `null` |
+| `api/advance.php` | Marks a slideshow job complete so the next job can play |
+| `api/my-photos.php` | Finds or deletes a visitor's selected photos using name + last four digits |
+| `api/file.php` | Validates an opaque filename and serves the image bytes |
+| `api/admin-*.php` | Operator PIN login/logout and protected photo listing/deletion |
+| `src/bootstrap.php` | Loads configuration/modules and provides shared API helpers |
+| `src/db.php` | Creates the PDO connection and ensures the schema exists |
+| `src/validation.php` | Server-side validation and uploaded-file normalization |
+| `src/visitors.php` | Visitor identity matching and visitor-record lifecycle |
+| `src/photos.php` | Photo storage, lookup, deletion, admin listing and retention cleanup |
+| `src/jobs.php` | Database-backed FIFO slideshow job creation and completion |
+| `src/auth.php` | Operator session lifecycle and authorization checks |
+| `src/rate_limit.php` | IP-based request-attempt limiting stored in MySQL |
+| `sql/schema.sql` | Database table definitions |
+| `uploads/` | Stored uploaded images; intended to be blocked from direct web access |
+| `assets/css/`, `assets/js/` | Responsive styling and browser-side application logic |
+
+## Data model
+
+```mermaid
+erDiagram
+    VISITORS ||--o{ PHOTOS : owns
+    VISITORS {
+        char id PK "UUID"
+        varchar name_display
+        varchar name_norm
+        char ident_last4 "nullable"
+        boolean consent
+        datetime consent_at
+        datetime created_at
+        datetime last_seen_at
+    }
+    PHOTOS {
+        int id PK "auto increment"
+        char visitor_id FK
+        varchar filename UK
+        varchar mime
+        int bytes
+        datetime uploaded_at
+    }
+    JOBS {
+        bigint seq PK "FIFO sequence"
+        char id UK "job UUID"
+        text photo_ids "JSON array of photo IDs"
+        datetime created_at
+        datetime completed_at "nullable"
+    }
+    RATE_LIMITS {
+        bigint id PK
+        varchar bucket
+        varchar ip
+        datetime created_at
+    }
+```
+
+- `visitors` identifies a visitor by normalized name and optional last four phone digits. The unique key on `(name_norm, ident_last4)` prevents duplicate identities where the optional digits are present; MySQL permits multiple `NULL` values in this unique key.
+- `photos` stores metadata only. The image bytes are stored in `uploads/` under a UUID-based filename. A foreign key links each photo to its visitor and cascades the photo-row deletion when a visitor row is deleted.
+- `jobs` stores one queue job per successful upload. `seq` determines FIFO order; `photo_ids` stores the ordered photo IDs for that job.
+- `rate_limits` stores IP-based attempt records for visitor lookup/delete and operator PIN login.
+- The schema uses InnoDB and `utf8mb4`; timestamps are stored in UTC.
+
+## Upload flow
+
+```mermaid
+sequenceDiagram
+    participant Browser as Visitor browser
+    participant PHP as api/upload.php
+    participant Files as PHP upload temp / uploads/
+    participant DB as MySQL
+    participant TV as display.php
+
+    Browser->>PHP: POST multipart (name, last4?, consent, files[])
+    PHP->>PHP: Check method, XHR header and consent
+    PHP->>PHP: Validate name, optional last4 and file count
+    PHP->>Files: PHP receives files in temporary upload area
+    PHP->>PHP: Fileinfo MIME check + getimagesize()
+    alt Any file invalid / too large
+        PHP-->>Browser: JSON error (400 / 413 / 415)
+    else Files pass validation
+        PHP->>Files: Move files to UUID filenames in uploads/
+        PHP->>DB: Begin transaction
+        PHP->>DB: Find or create visitor
+        PHP->>DB: Insert photo metadata rows
+        PHP->>DB: Create FIFO job (new photos + prior photos)
+        PHP->>DB: Commit
+        PHP-->>Browser: 201 with visitor name, returning flag and photo URLs
+        TV->>PHP: Poll api/feed.php
+        PHP->>DB: Read oldest pending job
+        PHP-->>TV: Job ID, slide duration and ordered slides
+        TV->>PHP: GET api/file.php for each photo
+        TV->>PHP: POST api/advance.php after job finishes
+        PHP->>DB: Mark job completed
+    end
+```
+
+## Queue and display behaviour
+
+1. `save_upload()` validates and moves the uploaded image files into `uploads/`.
+2. Within a MySQL transaction, the application finds or creates the visitor, inserts photo metadata and creates one job.
+3. The job's photo order is new uploads first, followed by up to `max_prior_slides` earlier photos, oldest-to-newest among the selected earlier photos.
+4. `api/feed.php` calls `current_job()`, which marks over-age pending jobs stale and returns the oldest remaining job.
+5. `display.js` polls at `poll_interval_ms`, plays the slides for `slide_duration_ms`, and calls `api/advance.php` when the job finishes. The client retries advancing if needed and backs off when the server is unreachable.
+6. If no job is pending, the display shows its idle state. Jobs whose photos have since been deleted are resolved without those missing photos; an empty job is completed and skipped.
+
+## Concurrency and consistency
+
+- **Upload requests:** PHP receives each request's uploaded files in its own temporary upload area. The application uses UUID filenames so different uploads do not intentionally overwrite each other's files.
+- **Database writes:** visitor/photo/job changes are grouped in a PDO transaction. A unique visitor identity key handles a simultaneous first upload for the same normalized name and last-four combination.
+- **Filesystem and database:** filesystem moves/deletes are not part of the MySQL transaction. The upload code attempts to remove newly moved files if the database transaction fails; a process or machine failure at the wrong moment can still leave an orphan file.
+- **Queue ordering:** the `jobs.seq` auto-increment value defines FIFO order. Each upload creates a single job, keeping that upload's photos grouped together.
+- **Display polling:** the display asks for the oldest pending job and later marks it complete. The implementation is intended for one display consumer; it does not implement a distributed claim/lease for several competing displays.
+
+## Privacy and security controls
+
+| Risk | Implemented control | Important limitation |
+|---|---|---|
+| Upload without consent | Consent is checked by the server before file storage. | Consent is recorded at visitor level, not as a separate per-photo event. |
+| Fake file extension / MIME | Fileinfo detects actual MIME; `getimagesize()` checks image readability. | Files are not re-encoded or sanitized at the pixel/metadata level. |
+| Direct filename disclosure | Random UUID-based filenames; photo bytes served through `api/file.php`. | Display/file access is not protected by a secret display key or visitor authentication. |
+| Path traversal | File endpoint accepts only UUID plus an allowed extension. | Web-server directory protections should still be verified in deployment. |
+| Visitor data lookup abuse | Name + last-four lookup is rate-limited by IP. | Name + last four is weak identity and can be known/shared. |
+| Operator PIN guessing | 5 attempts per 15 minutes per IP; `password_verify()` checks the configured hash. | Change the sample PIN before real use and use HTTPS on deployed systems. |
+| Operator session theft | HttpOnly, SameSite=Strict cookie; Secure flag when HTTPS is detected; session expiry. | Session lifetime defaults to 8 hours. |
+| Cross-site state-changing requests | Mutating endpoints require `X-Requested-With: fetch`. | This is a basic request guard, not a substitute for a full CSRF-token design in every deployment. |
+| Stored personal data | Minimal visitor identity fields; visitor can delete photos; retention cleanup is configurable. | Original image metadata, including possible EXIF/GPS, is not stripped by this implementation. |
+| Old queue entries | Pending jobs older than configured age are marked complete when feed is read. | Cleanup depends on feed requests for stale queue processing. |
+
+## Configuration
+
+The application loads `config.php` when present; otherwise it falls back to `config.sample.php`.
+
+| Configuration | Default | Description |
+|---|---:|---|
+| `db.host` | `127.0.0.1` | MySQL host |
+| `db.port` | `3306` | MySQL port |
+| `db.name` | `visitor_photo_slideshow` | Database name |
+| `db.user` | `root` | XAMPP default database user |
+| `db.password` | empty | XAMPP default password |
+| `operator_pin_hash` | sample hash | Password hash for operator PIN (sample PIN: `1234`) |
+| `session_hours` | `8` | Operator session duration |
+| `max_file_mb` | `10` | Per-photo upload limit |
+| `max_files` | `10` | Photos per upload |
+| `max_prior_slides` | `30` | Number of earlier photos included in a returning visitor's job |
+| `retention_days` | `30` | Retention period; `0` disables automatic deletion |
+| `queue_stale_minutes` | `30` | Maximum age for pending jobs |
+| `slide_duration_ms` | `5000` | Duration per slide |
+| `poll_interval_ms` | `3000` | Display polling interval |
+| `debug` | `false` | Whether API errors may expose exception messages |
+
+## Local setup (XAMPP)
+
+1. Start Apache and MySQL in the XAMPP Control Panel.
+2. Copy the project folder into `C:\xampp\htdocs\visitor-photo-slideshow`.
+3. Optionally copy `config.sample.php` to `config.php` and set the database credentials and a newly generated operator PIN hash.
+4. Open `http://localhost/visitor-photo-slideshow/` in a browser. The application creates the database (if the configured MySQL user has permission) and tables on first use. Alternatively, import `sql/schema.sql` using phpMyAdmin after creating/selecting the database.
+5. Open `display.php` on the TV/computer and `admin.php` for operator management. Change the sample operator PIN before using the system with real visitors.
+
+Required PHP extensions listed by the project: `pdo_mysql`, `fileinfo` and `mbstring`.
+
 
 ## 3. Data Model
 
