@@ -12,7 +12,7 @@ The application has three runtime surfaces sharing one backend:
 2. **Display page** (`/display`) — a full-screen slideshow on a TV/monitor. It polls the backend for the current slideshow job and plays each photo for a fixed duration.
 3. **Admin page** (`/admin`) — PIN-gated operator area for photo moderation (list/delete).
 
-It is a **single-instance web deployment**: one Node process, one SQLite file, one local `uploads/` directory. This is a deliberate demo-scale choice (see §2).
+It is a **single-instance web deployment**: one Node process, one MySQL database, one local `uploads/` directory. This is a deliberate demo-scale choice (see §2).
 
 ---
 
@@ -63,7 +63,7 @@ visitor-photo-slideshow/
 │       │
 │       ├── api/                      # All HTTP calls live here; components never call fetch
 │       │   ├── http.js               # fetch wrapper: base URL, JSON, credentials, error normalization
-│       │   ├── photosApi.js          # Upload, list by visitor, slideshow feed
+│       │   ├── photosApi.js          # Upload, list by visitor, slideshow feed, feed advance
 │       │   ├── visitorsApi.js        # Find-or-create visitor
 │       │   └── adminApi.js           # Login, logout, list all, delete photo
 │       │
@@ -74,22 +74,24 @@ visitor-photo-slideshow/
 │           └── global.css            # CSS variables, base reset, responsive breakpoints, TV-size rules
 │
 └── server/                       # Express API plus static host for the built client
-    ├── package.json              # Server dependencies (express, better-sqlite3, multer, etc.)
-    ├── .env.example              # PORT, OPERATOR_PIN_HASH, SESSION_SECRET, UPLOAD_DIR, DB_PATH, MAX_FILE_MB
+    ├── package.json              # Server dependencies (express, mysql2, multer, file-type, etc.)
+    ├── .env.example              # PORT, NODE_ENV, DB_HOST/PORT/USER/PASSWORD/NAME, OPERATOR_PIN_HASH,
+    │                             # SESSION_SECRET, UPLOAD_DIR, MAX_FILE_MB, MAX_FILES_PER_UPLOAD,
+    │                             # RETENTION_DAYS, QUEUE_STALE_MINUTES, SLIDE_DURATION_MS, TZ
     ├── src/
-    │   ├── index.js              # Entry point: load config, init DB, start listening
+    │   ├── index.js              # Entry point: load config, init DB pool, start listening
     │   ├── app.js                # Express setup: middleware, API routes, /uploads static, serves ../client/dist with SPA fallback
     │   │
     │   ├── config/
     │   │   └── env.js            # Reads and validates environment variables; single source of config
     │   │
     │   ├── db/
-    │   │   ├── connection.js     # Opens better-sqlite3 database and applies schema on startup
-    │   │   └── schema.sql        # Tables: visitors, photos (+ indexes)
+    │   │   ├── connection.js     # Opens mysql2 pool; applies schema.mysql.sql on boot
+    │   │   └── schema.mysql.sql  # Tables: visitors, photos (+ indexes, CHECK constraints)
     │   │
     │   ├── routes/               # HTTP layer only: parse request, call service, send response
     │   │   ├── visitors.routes.js # POST /api/visitors (find-or-create)
-    │   │   ├── photos.routes.js   # POST upload, GET by visitor, GET slideshow feed
+    │   │   ├── photos.routes.js   # POST upload, GET by visitor, GET feed, POST feed/advance
     │   │   └── admin.routes.js    # POST login/logout, GET all photos, DELETE photo
     │   │
     │   ├── services/             # Business logic and DB queries
@@ -99,7 +101,7 @@ visitor-photo-slideshow/
     │   │
     │   ├── middleware/
     │   │   ├── upload.js          # Multer config: size limit, image MIME whitelist, safe filenames
-    │   │   ├── requireOperator.js # Guards admin routes via session cookie
+    │   │   ├── requireOperator.js # Guards admin routes via signed session cookie
     │   │   ├── loginRateLimit.js  # Throttles PIN attempts (brute-force protection)
     │   │   ├── validate.js        # Runs request body/query checks and returns 400 with field errors
     │   │   └── errorHandler.js    # Central JSON error responses; hides internals
@@ -107,12 +109,11 @@ visitor-photo-slideshow/
     │   └── validators/
     │       └── schemas.js         # Server-side validation rules for visitor, upload, and login payloads
     │
-    ├── data/                     # Runtime SQLite file (gitignored)
-    │   └── .gitkeep              # Keeps folder in repo so DB path exists (OPTIONAL)
+    ├── data/                     # (unused in MySQL mode; kept for future SQLite fallback — OPTIONAL)
     ├── uploads/                  # Runtime uploaded images (gitignored)
     │   └── .gitkeep              # Keeps folder in repo so upload path exists (OPTIONAL)
     └── tests/                    # (OPTIONAL)
-        └── photos.test.js        # Smoke test for upload + slideshow feed
+        └── photos.test.js        # Jest + Supertest tests for upload + feed endpoints
 ```
 
 **Module boundaries:**
@@ -133,21 +134,21 @@ visitor-photo-slideshow/
 |---|---|---|
 | Frontend | React + Vite | Component model fits three distinct pages (kiosk, display, admin). Vite gives a fast dev loop and a simple production build. Well-understood, easy to demo. |
 | Backend | Node.js + Express | Minimal HTTP layer with a huge ecosystem. Same language as the frontend, so one mental model. No framework overhead for a small API surface. |
-| Database | SQLite via `better-sqlite3` | Zero operational setup; the DB is a single file. Synchronous API removes async race complexity for a demo. Schema is plain SQL and ports to Postgres with minimal changes. |
+| Database | MySQL 8.0.16+ / MariaDB 10.2.1+ via `mysql2` pool | XAMPP/phpMyAdmin familiarity for local dev; real foreign keys and CHECK constraints; schema is portable to managed MySQL. |
 | File storage | Local `uploads/` directory | Sufficient for a single-instance demo. Files are served via an app route (not static directory listing) so filenames are opaque. Swappable for S3 later — see §7. |
 | Slideshow transport | HTTP polling (2 s) | Simpler than WebSockets/SSE and adequate for a 5 s-per-slide cadence. A poll returns the current job; the client animates locally. |
 | Validation | `multer` (limits) + `file-type` (magic bytes) | Defense in depth: extension/MIME check *and* magic-byte sniffing so a renamed `.exe` cannot pass as `.jpg`. |
-| Auth | Signed session token in httpOnly cookie | Operator PIN verified against a hash; token guards admin routes. Cheap and adequate for a demo. |
+| Auth | Operator PIN verified against a hash; signed session token in httpOnly cookie | PIN never leaves the server in plaintext; token guards admin routes and is unreadable by JS (XSS-resistant). |
 | Testing | Jest + Supertest | Standard for Express; tests hit the API without a browser. Fast and deterministic. |
 | Config | `dotenv` + `.env.example` | All tunables (retention, size limits, slide duration) are env vars with documented defaults. No secrets committed. |
 
-**Non-choice (explicitly rejected):** microservices, message queues, Kubernetes, a separate auth service. All are unjustified at this scale and would hurt explainability.
+**Non-choice (explicitly rejected):** microservices, message queues, Kubernetes, a separate auth service, an ORM (Prisma/Sequelize). All are unjustified at this scale and would hurt explainability.
 
 ---
 
 ## 3. Data Model
 
-Two tables. `visitors` is keyed by a normalized identifier; `photos` belongs to a visitor.
+Two tables. `visitors` is keyed by a UUID; `photos` belongs to a visitor and uses an unsigned integer id for cheap admin operations.
 
 ### 3.1 Entity-Relationship (Mermaid)
 
@@ -155,65 +156,94 @@ Two tables. `visitors` is keyed by a normalized identifier; `photos` belongs to 
 erDiagram
     VISITORS ||--o{ PHOTOS : "has"
     VISITORS {
-        integer id PK
-        text name_display "as entered"
-        text name_norm "lower/trim/collapse"
-        text ident_last4 "nullable, 4 digits"
-        integer consent "0/1"
-        text consent_at "ISO8601 UTC"
-        text created_at "ISO8601 UTC"
-        text last_seen_at "ISO8601 UTC"
+        char36 id PK "UUID"
+        varchar60 name_display "as entered"
+        varchar60 name_norm "lower/trim/collapse"
+        char4 ident_last4 "nullable, 4 digits"
+        tinyint consent "0/1"
+        datetime3 consent_at "UTC ISO8601"
+        datetime3 created_at "UTC"
+        datetime3 last_seen_at "UTC"
     }
     PHOTOS {
-        integer id PK
-        integer visitor_id FK
-        text filename "opaque uuid.ext"
-        text mime "image/jpeg or image/png"
-        integer bytes "size"
-        text uploaded_at "ISO8601 UTC"
+        int_unsigned id PK "auto-increment"
+        char36 visitor_id FK
+        varchar64 filename "opaque uuid.ext"
+        varchar100 mime "image/jpeg or image/png"
+        int_unsigned bytes "size"
+        datetime3 uploaded_at "UTC"
     }
 ```
 
-### 3.2 SQL Schema (`server/src/db/schema.sql`)
+### 3.2 SQL Schema (`server/src/db/schema.mysql.sql`)
 
 ```sql
-PRAGMA foreign_keys = ON;
+-- =============================================================================
+-- schema.mysql.sql
+-- Visitor Photo Slideshow: MariaDB / MySQL version of the schema
+-- (use in phpMyAdmin / XAMPP: open the "SQL" tab, paste, and run)
+--
+-- Requirements: MariaDB 10.2.1+ (or MySQL 8.0.16+) so CHECK constraints and
+-- expression defaults work, and InnoDB so foreign keys work.
+-- =============================================================================
+
+CREATE DATABASE IF NOT EXISTS visitor_photo_slideshow
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE visitor_photo_slideshow;
 
 CREATE TABLE IF NOT EXISTS visitors (
-  id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  name_display  TEXT    NOT NULL,
-  name_norm     TEXT    NOT NULL,
-  ident_last4   TEXT,                          -- nullable: identifier is optional
-  consent       INTEGER NOT NULL DEFAULT 0,    -- 0/1
-  consent_at    TEXT,                          -- ISO8601 UTC
-  created_at    TEXT    NOT NULL,
-  last_seen_at  TEXT    NOT NULL
-);
+  id            CHAR(36)     NOT NULL,        -- random UUID from the app; not guessable/enumerable
+  name_display  VARCHAR(60)  NOT NULL,        -- name as typed, shown back to the visitor
+  name_norm     VARCHAR(60)  NOT NULL,        -- trimmed/lowercased/single-spaced; matching only
+  ident_last4   CHAR(4)      NULL,            -- optional; NULL = no identifier given (treated as new each visit)
+  consent       TINYINT(1)   NOT NULL,        -- 0/1; app refuses uploads unless 1
+  consent_at    DATETIME(3)  NULL,            -- UTC; set exactly when consent = 1
+  created_at    DATETIME(3)  NOT NULL DEFAULT (UTC_TIMESTAMP(3)),
+  last_seen_at  DATETIME(3)  NOT NULL DEFAULT (UTC_TIMESTAMP(3)),
 
--- Lookup key for returning-visitor detection.
-CREATE INDEX IF NOT EXISTS idx_visitors_lookup
-  ON visitors (name_norm, COALESCE(ident_last4, ''));
+  PRIMARY KEY (id),
+  KEY idx_visitors_lookup (name_norm, ident_last4),
+
+  CONSTRAINT chk_visitors_name_display CHECK (CHAR_LENGTH(TRIM(name_display)) BETWEEN 1 AND 60),
+  CONSTRAINT chk_visitors_name_norm    CHECK (CHAR_LENGTH(name_norm) BETWEEN 1 AND 60),
+  CONSTRAINT chk_visitors_ident_last4  CHECK (ident_last4 IS NULL OR ident_last4 REGEXP '^[0-9]{4}$'),
+  CONSTRAINT chk_visitors_consent      CHECK (consent IN (0, 1)),
+  CONSTRAINT chk_visitors_consent_at   CHECK ((consent = 0 AND consent_at IS NULL)
+                                           OR (consent = 1 AND consent_at IS NOT NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS photos (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  visitor_id  INTEGER NOT NULL REFERENCES visitors(id) ON DELETE CASCADE,
-  filename    TEXT    NOT NULL UNIQUE,         -- opaque uuid.ext, no PII
-  mime        TEXT    NOT NULL,
-  bytes       INTEGER NOT NULL,
-  uploaded_at TEXT    NOT NULL
-);
+  id           INT UNSIGNED  NOT NULL AUTO_INCREMENT,
+  visitor_id   CHAR(36)      NOT NULL,
+  filename     VARCHAR(64)   NOT NULL,                 -- "<uuid>.<ext>"; never contains names or original filenames
+  mime         VARCHAR(100)  NOT NULL,
+  bytes        INT UNSIGNED  NOT NULL,
+  uploaded_at  DATETIME(3)   NOT NULL DEFAULT (UTC_TIMESTAMP(3)),
 
-CREATE INDEX IF NOT EXISTS idx_photos_visitor
-  ON photos (visitor_id, uploaded_at);
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_photos_filename (filename),
+
+  KEY idx_photos_visitor_uploaded (visitor_id, uploaded_at),
+  KEY idx_photos_uploaded_at (uploaded_at),
+
+  CONSTRAINT fk_photos_visitor FOREIGN KEY (visitor_id)
+    REFERENCES visitors (id) ON DELETE CASCADE,
+  CONSTRAINT chk_photos_mime  CHECK (mime LIKE 'image/%'),
+  CONSTRAINT chk_photos_bytes CHECK (bytes > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 ```
 
 ### 3.3 Notes on the Model
 
+- **`visitors.id` is a UUID** — not guessable/enumerable, so a leaked id cannot be used to probe other visitors.
+- **`photos.id` is `INT UNSIGNED AUTO_INCREMENT`** — cheap for admin list/delete; no PII.
 - **`name_norm`** exists so lookups are case/whitespace insensitive without mutating the display name.
-- **`ident_last4` is nullable** — matches the assumption that the identifier is optional (omitted → treated as new each visit).
+- **`ident_last4` is nullable** — matches the assumption that the identifier is optional (omitted → treated as new each visit). `NULL` rows are still indexed by MySQL; lookup is `WHERE name_norm = ? AND ident_last4 = ?`, and `NULL` never matches a supplied value, so null-identifier visitors are always treated as new.
 - **`filename` is an opaque UUID** — no names or phone digits leak into filesystem paths or URLs.
-- **`ON DELETE CASCADE`** implements the "delete my photos" action in one statement.
-- **Timestamps are UTC ISO8601 strings** — SQLite has no native datetime; strings sort correctly and are portable.
+- **`ON DELETE CASCADE`** deletes photo **rows** when a visitor is deleted. **It does not delete files** — `photoService` collects filenames first, deletes rows, then unlinks files.
+- **Timestamps are `DATETIME(3)` in UTC** — millisecond precision, defaulted server-side via `UTC_TIMESTAMP(3)`. Cross-version safe; portable to managed MySQL.
 
 ---
 
@@ -232,13 +262,14 @@ flowchart LR
     subgraph Server["Express API (single instance)"]
       U[POST /api/photos]
       Q[GET /api/photos/feed]
+      QA[POST /api/photos/feed/advance]
       Del[DELETE /api/admin/photos/:id]
       V[Validation<br/>multer + file-type]
       QS[Feed service<br/>DB-backed]
       Auth[requireOperator]
     end
 
-    DB[(SQLite<br/>visitors, photos)]
+    DB[(MySQL<br/>visitors, photos)]
     FS[(uploads/<br/>opaque files)]
 
     K -->|name, consent, files| U
@@ -246,6 +277,7 @@ flowchart LR
     V --> DB
     D -->|poll every 2s| Q
     Q --> QS --> DB
+    D -->|POST advance| QA --> QS
     D -->|GET /uploads/:file| FS
     A -->|PIN| Auth
     A -->|list/delete| Del --> DB
@@ -259,7 +291,7 @@ sequenceDiagram
     participant V as Visitor (Kiosk)
     participant API as Express
     participant Val as Validator
-    participant DB as SQLite
+    participant DB as MySQL
     participant FS as uploads/
     participant Feed as Feed
 
@@ -269,7 +301,7 @@ sequenceDiagram
     Val-->>API: ok / reject (400/413/415)
     API->>DB: upsert visitor (find by name_norm+last4)
     API->>FS: write files under uuid names
-    API->>DB: insert photo rows
+    API->>DB: insert photo rows (one transaction)
     API->>Feed: enqueue slideshow job (new first, then prior)
     API-->>V: 201 {visitor_id, accepted, feed_position}
 ```
@@ -282,7 +314,7 @@ sequenceDiagram
 4. When the job's photos are exhausted, the client calls `POST /api/photos/feed/advance` to mark it complete; the server promotes the next job.
 5. If `null`, the client shows the idle "Welcome" screen.
 
-This keeps **timing on the client** (smooth animation) while **ordering on the server** (authoritative FIFO).
+This keeps **timing on the client** (smooth animation) while **ordering on the server** (authoritative FIFO). **Visitor ids are UUID strings; photo ids are unsigned integers.**
 
 ---
 
@@ -291,17 +323,17 @@ This keeps **timing on the client** (smooth animation) while **ordering on the s
 - **Uploads are validated before any write.** Files land in a temp path, then move to `uploads/` only after all checks pass and the DB transaction commits. Partial uploads never appear in the feed.
 - **One visitor's set plays at a time (FIFO).** Concurrent uploads enqueue jobs; the display never interleaves two visitors' photos.
 - **Self-append:** if a visitor uploads again while their own job is playing, new photos append to the **end** of their current job rather than interrupting.
-- **`better-sqlite3` is synchronous**, so within the single Node process, DB writes are serialized — no write-write races. This is a deliberate simplification justified by the single-instance assumption.
+- **`mysql2` pool with InnoDB.** Each upload's visitor upsert + photo inserts run inside a single transaction (`START TRANSACTION ... COMMIT`), so concurrent uploads cannot interleave partial writes. InnoDB row locks serialize FK writes; the feed service reads committed rows only.
 - **Feed persistence:** the feed is derived from DB state plus an in-memory pointer; on restart it rebuilds from incomplete jobs. Jobs older than `QUEUE_STALE_MINUTES` (default 120) are dropped on resume.
 
 ---
 
 ## 6. Security and Privacy Posture (summary)
 
-- Consent required server-side (not just client-side); recorded with timestamp.
+- Consent required server-side (not just client-side); recorded with timestamp and CHECK-constrained to be consistent with `consent`.
 - Files served via an app route with opaque UUID names; no directory listing.
 - Magic-byte validation prevents disguised executables.
-- Retention job deletes photos older than `RETENTION_DAYS` (default 30) and cascades the visitor row when it has no photos.
+- Retention job deletes photos older than `RETENTION_DAYS` (default 30); when a visitor has no remaining photos, the visitor row is deleted and files are unlinked by the service.
 - Self-service deletion via name + last-4 hard-deletes photos and the visitor record.
 - Admin routes guarded by `requireOperator` (signed session token in httpOnly cookie) + `loginRateLimit` on PIN attempts.
 - No secrets in the repo; all tunables in `.env.example`.
@@ -314,7 +346,7 @@ Full privacy rationale lives in `ASSUMPTIONS.md` §2.
 
 These are intentionally out of scope (see `ASSUMPTIONS.md` §7) but noted so the design's seams are explicit:
 
-- **Horizontal scaling** would require object storage (S3) and a shared DB (Postgres), and a real queue (Redis) instead of in-memory pointer state.
+- **Horizontal scaling** would require object storage (S3) and a shared managed MySQL, plus a real queue (Redis) instead of in-memory pointer state.
 - **Real user accounts** — currently a shared operator PIN.
 - **Image moderation** (NSFW detection) before display.
 - **Guardian consent flow** for minors.
@@ -328,12 +360,14 @@ Each of these is a localized change: storage swaps behind the `/uploads/:file` r
 
 | Decision | Alternative considered | Why chosen |
 |---|---|---|
-| SQLite | Postgres | Zero ops at demo scale; schema ports cleanly. |
+| MySQL | Postgres | XAMPP familiarity for local dev; real FK + CHECK support; schema ports cleanly. |
+| `mysql2` pool + plain SQL | ORM (Prisma/Sequelize) | Plain SQL keeps queries explainable; no ORM abstraction to defend in the demo. |
 | Local uploads | S3 | Single instance; swappable via one route. |
 | Polling | WebSockets | Adequate for 5 s slides; far simpler. |
 | Name + last-4 | Name only / email / code | Balances disambiguation vs PII minimization. |
 | FIFO one-at-a-time | Interleaved | Keeps each visitor's story coherent on screen. |
-| Sync SQLite driver | Async driver | Removes write races in a single-process design. |
+| UUID visitor ids | Auto-increment | Not guessable/enumerable; photo ids stay `INT` for cheap admin ops. |
+| httpOnly cookie session | localStorage token | Not readable by JS; mitigates XSS token theft. |
 
 ---
 
