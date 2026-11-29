@@ -31,3 +31,20 @@
 - Documented that `ON DELETE CASCADE` removes rows only; the service unlinks files.
 
 **Lesson:** the AI produced a correct artifact, but the **cross-document consistency** is the actual work the assignment grades. I now run a consistency check after every prompt.
+
+## Entry 5 — Schema output used the wrong database engine
+
+**What I asked:** (Prompt 2) "Produce ONLY the MySQL/MariaDB schema" with fixed stack, indexes, CHECK constraints, and the cascade-does-not-delete-files caveat.
+
+**What the AI gave:** A very thorough **SQLite** schema — `PRAGMA foreign_keys`, `strftime()` defaults, `TEXT` UUID, `GLOB` for the last-4 check, and an expression index `COALESCE(ident_last4, '')`. The column explanations, privacy analysis, and gap analysis were excellent and stack-agnostic. But the DDL would not run in MySQL.
+
+**How I noticed:** The first line was `PRAGMA foreign_keys = ON;` — that's SQLite-only. I had already reconciled all docs to MySQL in Entry 3, so this output was a regression to the old stack.
+
+**How I fixed it:**
+- Kept the correct MySQL DDL I already had in `server/src/db/schema.mysql.sql`.
+- Merged the AI's **column-purpose table**, **privacy risks and mitigations**, and **gap analysis** into `ARCHITECTURE.md` §3.3 — they're engine-agnostic and genuinely valuable.
+- Acted on the four real gaps the AI flagged: added a retention job, a visitor-deletion route, consent to the UI and validators, and rate-limiting on the visitor-lookup endpoint. Recorded them in `ARCHITECTURE.md` §4.4 and the tree.
+- Added the accepted kiosk-grade identity risk to `ASSUMPTIONS.md` §1.2.
+- Ignored the "SQLite-specific syntax and Postgres portability" table — irrelevant for MySQL.
+
+**Lesson:** always check the first line of a schema for `PRAGMA` — it's the tell that the AI silently reverted to SQLite. The AI's **analysis** was reusable even when its **DDL** wasn't; I should separate "keep the reasoning" from "keep the code."

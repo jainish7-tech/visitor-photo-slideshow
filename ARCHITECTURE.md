@@ -370,6 +370,37 @@ Each of these is a localized change: storage swaps behind the `/uploads/:file` r
 | httpOnly cookie session | localStorage token | Not readable by JS; mitigates XSS token theft. |
 
 ---
+### 3.3 Notes on the Model
+
+**Column purposes**
+
+| Column | Purpose |
+|---|---|
+| `visitors.id` | Random UUID primary key, so visitor ids can't be guessed or enumerated. |
+| `name_display` | Name exactly as typed, shown back to the visitor. |
+| `name_norm` | Normalized name (trimmed, lowercased, single-spaced), used only for matching. |
+| `ident_last4` | Last 4 digits of a phone number, stored as `CHAR(4)` to preserve format. `NULL` if the visitor skipped it. |
+| `consent` | 0/1 flag for photo-use consent. |
+| `consent_at` | UTC timestamp of consent. A CHECK requires it to be set exactly when `consent = 1`. |
+| `created_at` | UTC time the visitor first registered. |
+| `last_seen_at` | UTC time of the most recent visit, used for retention. |
+| `photos.id` | Unsigned integer primary key, used for admin delete and slideshow ordering ties. |
+| `photos.visitor_id` | Owner. Deleting the visitor deletes their photo rows (`ON DELETE CASCADE`). |
+| `photos.filename` | Opaque `<uuid>.<ext>` name of the file in `uploads/`. Never contains the visitor's name or the original filename. |
+| `photos.mime` | Validated image type, stored for response headers and admin display. |
+| `photos.bytes` | File size, for admin display and sanity checks. |
+| `photos.uploaded_at` | UTC upload time, used for feed ordering and retention. |
+
+**Privacy risks and mitigations**
+
+- **PII is minimal.** The only personal data is a name and an optional last-4 digits. No raw phone number, email, or original filename is stored, and file names are opaque UUIDs.
+- **Weak identity check.** Anyone who knows a person's name and last 4 digits can load that person's prior photos, and there are only 10,000 possible values. The identifier is optional, so a visitor can stay anonymous, and a lookup returns only that one visitor's photos. The visitor-lookup endpoint is rate-limited (see §6). This is documented as an accepted, kiosk-grade risk in `ASSUMPTIONS.md` §1.2.
+- **No enumeration.** Visitor ids are random UUIDs, so guessing `/api/.../visitor/1, 2, 3` doesn't work.
+- **Indexes don't leak.** Indexes live inside the same MySQL database as the tables, protected by the same access controls. The database credentials are env vars, never committed.
+- **Cascade deletes rows, not files.** `ON DELETE CASCADE` removes `photos` rows but leaves the images in `uploads/`. `photoService` collects the filenames first, deletes the rows, then unlinks the files.
+- **Retention reaches visitors too.** Cleanup expires old photos **and** deletes visitors who have no remaining photos and are past retention, so the name and last-4 don't survive indefinitely. The `(visitor_id, uploaded_at)` index supports that check.
+- **Consent is enforced by the app, not the database.** The CHECK ties `consent_at` to `consent`, but only `photoService` can refuse an upload without consent. A DB-level guard would need a trigger, left out to keep the schema easy to explain.
+- **Uploads are public by design.** The display page needs unauthenticated image URLs, so UUID filenames are the only protection. Photo EXIF data (e.g., GPS) lives in the files, not the schema; stripping it is listed as a known limitation in §7.
 ### 4.4 API Endpoints
 
 | Method | Path | Auth | Purpose |
