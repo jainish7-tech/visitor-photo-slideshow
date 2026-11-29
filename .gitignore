@@ -1,5 +1,0 @@
-config.php
-uploads/*
-!uploads/.htaccess
-!uploads/.gitkeep
-*.log
