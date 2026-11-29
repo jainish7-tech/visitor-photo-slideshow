@@ -1,0 +1,8 @@
+# Apache (XAMPP). Keeps internals private and disables directory listings.
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^(src|sql|partials|uploads)(/|$) - [F,L]
+  RewriteRule ^config(\.sample)?\.php$ - [F,L]
+</IfModule>
